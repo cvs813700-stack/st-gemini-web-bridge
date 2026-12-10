@@ -34,6 +34,10 @@ AI 会自动完成密钥生成、扩展配置同步、端到端自测和隧道�
   - 本地防堵排队：通道忙碌时在本地等待，酒馆点停止或关窗自动撤销，不留僵尸排队单；
   - 支持按标签页隔离 worker，自动检测网页限流并冷却切换至其他空闲标签页/账号；
   - 内置一键解锁脚本（`scripts/unlock.cmd` / `scripts/unlock.sh`），同时解锁忙碌 worker 并清空排队。
+- **后台/最小化窗口精准保活（v1.1.0）**：
+  - 轮询心跳与任务派发迁移至扩展后台 Service Worker（配合 `chrome.alarms` 定时唤醒与 60 秒在线宽容），绕开后台标签页定时器降频；
+  - 点亮“接单中”后自动给该 Gemini 标签页设置 `autoDiscardable: false`，防止 Chrome 内存节省程序将其休眠卸载，且不影响其他日常浏览窗口；
+  - 后台无焦点写入增强（`Range` 选区 + Quill `<p>` 节点兜底 + 后台计时器 `BG_SLEEP` 防发送卡死 + 任务期间持续补扫工具确认卡），关页或关闭开关时通过 `/api/worker/offline` 秒级下线。
 
 ---
 
@@ -116,8 +120,9 @@ https://xxxx-xxxx.trycloudflare.com/mcp/<你的48位随机密钥>
    - 连接完成后，在 DevMode 工作区应能看到两个沙箱工具：**`read_inbox`** 与 **`write_outbox`**（没有 shell、也没有全盘文件读写权限）。
 4. **点亮右下角悬浮胶囊开始接单**
    - 保持这个 `gemini.google.com/devmode/...` 标签页处于打开状态；
-   - 点击页面右下角的悬浮胶囊 **`ST Bridge: 关闭（点击开启）`**，变成绿色 **`ST Bridge: 接单中·自动批准`** 即连通！
+   - 点击页面右下角的悬浮胶囊 **`ST Bridge: 关闭（点击开启）`**，变成绿色 **`ST Bridge: 接单中(后台保活)·自动批准`** 即连通！
    - 快捷操作：普通点击 = 开关接单；`Shift + 点击` = 开关“自动批准工具确认卡”。
+   - **（可选，强烈推荐）加一条 Chrome 自带白名单**：在装了该插件的 Chrome 窗口地址栏打开 `chrome://settings/performance` → 在 **“始终让这些网站保持活跃”** 里添加 `gemini.google.com`。这样只给 Gemini 放行，其他所有日常标签页和窗口照常省电。
 
 > **重要提示（临时隧道域名变更）**：使用免费免账号的 Cloudflare Quick Tunnel 时，**每次重新运行 `start.cmd` / `start.sh`，`trycloudflare.com` 的随机子域名都会变化**，需要在 `gemini.google.com/devmode` 里把新打印出来的 MCP URL 更新进去。如果不想每次改链接，可以用自己的免费 Cloudflare 命名隧道绑定固定域名（见下方“常见问题排查”）。
 
@@ -170,6 +175,10 @@ https://xxxx-xxxx.trycloudflare.com/mcp/<你的48位随机密钥>
   看终端日志里对应那条请求的 `task=t_xxxxxxxx`，直接打开 `data/outbox/t_xxxxxxxx.json` 查看原文（默认保留最近 5 份）。
 - **扩展胶囊一直显示 `鉴权失败(401)`？**  
   运行 `python setup.py` 重新同步 `chrome_ext/config.js`，然后在 `chrome://extensions/` 点击刷新本扩展并刷新 Gemini 网页。
+- **把 Chrome 最小化/切到后台玩酒馆时，偶尔响应偏慢怎么办？**  
+  1. 确认 `chrome://extensions/` 里扩展已更新到 `1.1.0` 且 Gemini 页胶囊显示 **`接单中(后台保活)`**（扩展本身已自动禁止该标签页被内存回收、由后台 Service Worker 保持心跳，不影响其他日常窗口）；
+  2. 在 `chrome://settings/performance` 中将 `gemini.google.com` 加入“始终让这些网站保持活跃”；
+  3. 若需长时间彻底最小化并让 Gemini 网页自身渲染也完全不降频，可给 Chrome 启动快捷方式追加防休眠参数：`--disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion`（需彻底退出重开 Chrome 生效）。
 - **如何用自己的固定域名替代临时 Quick Tunnel？**  
   1. 运行 `python setup.py --custom-domain your-mcp.example.com` 加入 Host 白名单；
   2. 用你自己的 Cloudflare 命名隧道将 `your-mcp.example.com` 指向 `http://127.0.0.1:3007`；

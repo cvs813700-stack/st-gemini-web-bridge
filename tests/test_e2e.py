@@ -10,6 +10,7 @@ Tests all core components with zero external dependencies, zero Chrome required,
   6. Local anti-jamming wait queue + clean client cancellation without polluting bridge QUEUE
   7. One-click unlock (worker release + clear_queue)
   8. Smart cleanup (immediate inbox deletion + rolling outbox retention)
+  9. Background keep-alive (60s TTL, X-Bridge-Ext-Version reporting, instant /api/worker/offline)
 """
 
 import json
@@ -78,12 +79,12 @@ def run_all_tests():
 
         # 1. Health & /v1/models
         st, h = http_json(f"{api_base}/health")
-        assert st == 200 and h["ok"] and h["online"] == 0, h
+        assert st == 200 and h["ok"] and h["online"] == 0 and h["worker_online_ttl"] == 60, h
         st, m = http_json(f"{api_base}/v1/models")
         assert st == 200 and m["data"][0]["id"] == "gemini-web-bridge", m
         st, mh = http_json(f"http://127.0.0.1:{mcp_port}/health")
         assert st == 200 and mh["sandboxed"] is True and mh["tools"] == ["read_inbox", "write_outbox"], mh
-        print("PASS [1/7] Health endpoints and /v1/models")
+        print("PASS [1/8] Health endpoints and /v1/models")
 
         # 2. MCP security: bad key -> 404, tools/list only has 2 sandboxed tools, path traversal rejected
         try:
@@ -109,7 +110,7 @@ def run_all_tests():
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "write_outbox", "arguments": {"task_id": "../evil", "content": "x"}}},
         )
         assert bad_write["result"]["isError"] is True, bad_write
-        print("PASS [2/7] MCP auth, strict 2-tool sandbox, and path-traversal rejection")
+        print("PASS [2/8] MCP auth, strict 2-tool sandbox, and path-traversal rejection")
 
         # 3. Online=0 fast-fail 503 on /v1/chat/completions
         try:
@@ -117,7 +118,7 @@ def run_all_tests():
             assert False, "expected 503 when online==0"
         except urllib.error.HTTPError as e:
             assert e.code == 503, e.code
-        print("PASS [3/7] Fast-fail 503 when no Chrome worker is online")
+        print("PASS [3/8] Fast-fail 503 when no Chrome worker is online")
 
         # 4. Full E2E with fake Chrome worker calling paginated read_inbox + write_outbox (SSE + non-stream)
         stop_worker = threading.Event()
@@ -129,7 +130,12 @@ def run_all_tests():
                     _, p = http_json(
                         f"{api_base}/api/poll",
                         "GET",
-                        headers={**auth_h, "X-Bridge-Worker": "w_fake01", "X-Bridge-Tab": "Gemini"},
+                        headers={
+                            **auth_h,
+                            "X-Bridge-Worker": "w_fake01",
+                            "X-Bridge-Tab": "Gemini",
+                            "X-Bridge-Ext-Version": "1.1.0",
+                        },
                     )
                     task = p.get("task")
                     if task:
@@ -212,7 +218,7 @@ def run_all_tests():
         sse_raw = OPENER.open(req_sse, timeout=15).read().decode("utf-8")
         assert "_.set('ok'," in sse_raw and "data: [DONE]" in sse_raw, sse_raw
         assert "预填前缀（prefill）" in observed_messages[-1], observed_messages[-1]
-        print("PASS [4/7] Full SSE E2E + paginated read_inbox + write_outbox + MVU prefill rules")
+        print("PASS [4/8] Full SSE E2E + paginated read_inbox + write_outbox + MVU prefill rules")
 
         for k in range(2):
             st, r = http_json(
@@ -225,7 +231,7 @@ def run_all_tests():
         # Verify inbox empty (immediately deleted) & outbox has exactly keep_outbox=2 files
         assert os.listdir(srv_mod.INBOX_DIR) == [], os.listdir(srv_mod.INBOX_DIR)
         assert len(os.listdir(srv_mod.OUTBOX_DIR)) == 2, os.listdir(srv_mod.OUTBOX_DIR)
-        print("PASS [5/7] Immediate inbox cleanup + rolling outbox retention (keep_outbox=2)")
+        print("PASS [5/8] Immediate inbox cleanup + rolling outbox retention (keep_outbox=2)")
 
         # 6. Local wait queue + cancel without entering bridge QUEUE
         stop_worker.set()
@@ -251,7 +257,7 @@ def run_all_tests():
         t_wait.join(timeout=2.0)
         assert not t_wait.is_alive() and box["out"][0]["ok"] is False
         assert os.listdir(srv_mod.INBOX_DIR) == []
-        print("PASS [6/7] Local anti-jamming wait queue + clean cancel (0 zombie pending)")
+        print("PASS [6/8] Local anti-jamming wait queue + clean cancel (0 zombie pending)")
 
         # 7. One-click unlock API clears busy worker and queued tasks
         with srv_mod.STATE_LOCK:
@@ -261,7 +267,21 @@ def run_all_tests():
         assert len(rel["released"]) == 1 and rel["cleared_queue"] == ["t_88888888"], rel
         _, h_clean = http_json(f"{api_base}/health")
         assert h_clean["pending"] == 0 and h_clean["workers"][0]["busy"] is False, h_clean
-        print("PASS [7/7] One-click unlock clears busy worker and stale queue")
+        assert h_clean["workers"][0]["ext_version"] == "1.1.0", h_clean
+        print("PASS [7/8] One-click unlock clears busy worker and stale queue")
+
+        # 8. Background keep-alive TTL (35s gap stays online) + instant /api/worker/offline
+        with srv_mod.STATE_LOCK:
+            srv_mod.WORKERS["w_fake01"]["last_poll"] = time.time() - 35
+            srv_mod.LAST_EXT_POLL = time.time() - 35
+        _, h_bg = http_json(f"{api_base}/health")
+        assert h_bg["online"] == 1 and h_bg["ext_online"] is True, h_bg
+
+        _, off_res = http_json(f"{api_base}/api/worker/offline", "POST", {"worker_id": "w_fake01"}, headers=auth_h)
+        assert off_res["ok"] is True and off_res["worker_id"] == "w_fake01", off_res
+        _, h_off = http_json(f"{api_base}/health")
+        assert h_off["online"] == 0 and h_off["ext_online"] is False, h_off
+        print("PASS [8/8] Background keep-alive TTL (60s) and instant /api/worker/offline")
 
         api_srv.shutdown()
         mcp_srv.shutdown()

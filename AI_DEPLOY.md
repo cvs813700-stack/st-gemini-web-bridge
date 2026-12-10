@@ -117,7 +117,8 @@ Use and fill in this exact handoff checklist when replying to the user:
      `<actual https://.../mcp/<mcp_key>>`
    - **Authentication / OAuth**：全部留空（密钥已在 URL 路径中，无需 OAuth）
 3. 确认页面弹窗完成握手，看到工具列表中出现 **`read_inbox`** 和 **`write_outbox`** 两个沙箱工具即连接成功。
-4. 点击该页面右下角的悬浮胶囊 **`ST Bridge: 关闭（点击开启）`**，使其变成绿色 **`ST Bridge: 接单中·自动批准`**（`Shift + 点击` 可切换自动批准工具卡）。
+4. 点击该页面右下角的悬浮胶囊 **`ST Bridge: 关闭（点击开启）`**，使其变成绿色 **`ST Bridge: 接单中(后台保活)·自动批准`**（`Shift + 点击` 可切换自动批准工具卡）。
+5. **（可选，强烈推荐）加一条 Chrome 自带白名单**：在装了该插件的 Chrome 窗口地址栏打开 `chrome://settings/performance` → 在 **“始终让这些网站保持活跃”** 里添加 `gemini.google.com`。这样只给 Gemini 放行，你其他所有日常窗口照常省电。
 
 #### 第 3 步：在 SillyTavern（酒馆）填入 API 并测试
 打开酒馆顶部 **API Connections**：
@@ -141,7 +142,7 @@ After giving the user this guide, explicitly offer to verify their connection on
 
 ## Phase 6: Post-Handoff Verification & Troubleshooting Reference
 
-Once the user confirms they enabled the Chrome pill, verify `"online": 1` (or higher):
+Once the user confirms they enabled the Chrome pill, verify `"online": 1` (or higher), `"worker_online_ttl": 60`, and worker `"ext_version": "1.1.0"`:
 
 ```bash
 curl --noproxy '*' -s http://127.0.0.1:3009/health

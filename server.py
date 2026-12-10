@@ -11,6 +11,7 @@ Runs two isolated HTTP servers inside one Python 3 standard-library process:
          GET  /api/poll
          POST /api/ack
          POST /api/cooldown
+         POST /api/worker/offline
          POST /api/worker/release   (supports clear_queue=true)
 
   2. Sandboxed MCP Tool Server (default 127.0.0.1:3007, expose ONLY via HTTPS tunnel):
@@ -64,6 +65,7 @@ HOURLY_SOFT_CAP = 25
 WINDOW_SECONDS = 3600
 ACK_BUSY_TIMEOUT = 30
 RUNNING_BUSY_TIMEOUT = 960  # 16 min safety fuse (> 15 min default request timeout)
+WORKER_ONLINE_TTL = 60      # Max heartbeat gap (seconds); 2x margin over 30s background alarm
 
 # --- MCP endpoint guard constants ---
 MCP_MAX_BODY = 4 * 1024 * 1024
@@ -363,6 +365,7 @@ def _ensure_worker(wid: str) -> dict:
             "window_start": time.time(),
             "last_dispatch": 0.0,
             "tab": "",
+            "ext_version": "legacy",
             "task_id": None,
         }
         WORKERS[wid] = w
@@ -423,7 +426,7 @@ def _health_snapshot() -> dict:
         online_count = 0
         idle_ready = 0
         for wid, w in WORKERS.items():
-            is_online = (now - w["last_poll"]) < 10
+            is_online = (now - w["last_poll"]) < WORKER_ONLINE_TTL
             cd_rem = max(0, int(w["cooldown_until"] - now))
             if is_online:
                 online_count += 1
@@ -441,11 +444,12 @@ def _health_snapshot() -> dict:
                     "cooldown_remaining": cd_rem,
                     "used_1h": w["used_1h"],
                     "tab": w["tab"],
+                    "ext_version": w.get("ext_version", "legacy"),
                     "task_id": tid,
                     "task_status": t_status,
                 }
             )
-        ext_online = online_count > 0 or ((now - LAST_EXT_POLL) < 10)
+        ext_online = online_count > 0 or ((now - LAST_EXT_POLL) < WORKER_ONLINE_TTL)
         pending = len(QUEUE)
     return {
         "ok": True,
@@ -460,6 +464,7 @@ def _health_snapshot() -> dict:
         "auth_enabled": bool(AppConfig.bridge_token),
         "timeout": AppConfig.timeout,
         "keep_outbox": AppConfig.keep_outbox,
+        "worker_online_ttl": WORKER_ONLINE_TTL,
     }
 
 
@@ -784,7 +789,7 @@ class LocalApiHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, X-Bridge-Worker, X-Bridge-Tab",
+            "Content-Type, Authorization, X-Bridge-Worker, X-Bridge-Tab, X-Bridge-Ext-Version",
         )
 
     def _send_json(self, code: int, obj: dict):
@@ -857,12 +862,14 @@ class LocalApiHandler(BaseHTTPRequestHandler):
             now = time.time()
             wid = (self.headers.get("X-Bridge-Worker") or "default").strip() or "default"
             tab = self.headers.get("X-Bridge-Tab", "")
+            ext_ver = (self.headers.get("X-Bridge-Ext-Version") or "").strip() or "legacy"
             with STATE_LOCK:
                 LAST_EXT_POLL = now
                 EXT_TAB_INFO = tab
                 w = _ensure_worker(wid)
                 w["last_poll"] = now
                 w["tab"] = tab
+                w["ext_version"] = ext_ver
                 _roll_window(w, now)
                 _reconcile_workers(now)
 
@@ -885,7 +892,7 @@ class LocalApiHandler(BaseHTTPRequestHandler):
                         idle = [
                             x
                             for x, ww in WORKERS.items()
-                            if (now - ww["last_poll"]) < 10
+                            if (now - ww["last_poll"]) < WORKER_ONLINE_TTL
                             and not ww["busy"]
                             and now >= ww["cooldown_until"]
                             and gap_ok(ww)
@@ -940,7 +947,7 @@ class LocalApiHandler(BaseHTTPRequestHandler):
         if path in ("/v1/chat/completions", "/chat/completions"):
             return self._handle_chat_completions()
 
-        if path in ("/api/ack", "/api/cooldown", "/api/worker/release"):
+        if path in ("/api/ack", "/api/cooldown", "/api/worker/offline", "/api/worker/release"):
             if not self._bridge_auth_ok():
                 return self._send_json(401, {"ok": False, "error": "unauthorized"})
             try:
@@ -952,6 +959,8 @@ class LocalApiHandler(BaseHTTPRequestHandler):
                 return self._handle_ack(body)
             if path == "/api/cooldown":
                 return self._handle_cooldown(body)
+            if path == "/api/worker/offline":
+                return self._handle_worker_offline(body)
             if path == "/api/worker/release":
                 res = release_workers_and_queue(
                     worker_id=str(body.get("worker_id") or "").strip(),
@@ -991,6 +1000,7 @@ class LocalApiHandler(BaseHTTPRequestHandler):
                         if not w.get("busy_since"):
                             w["busy_since"] = now
                 else:
+                    print(f"[{time.strftime('%H:%M:%S')}] [bridge] ACK failed worker={wid} task={tid}: {err}", flush=True)
                     if task:
                         task["status"] = "send_failed"
                         task["event"].set()
@@ -1001,6 +1011,15 @@ class LocalApiHandler(BaseHTTPRequestHandler):
                 if not ok:
                     task["event"].set()
         return self._send_json(200, {"ok": True})
+
+    def _handle_worker_offline(self, body: dict):
+        global LAST_EXT_POLL
+        wid = str(body.get("worker_id") or "").strip()
+        with STATE_LOCK:
+            if wid and wid in WORKERS:
+                WORKERS[wid]["last_poll"] = 0.0
+            LAST_EXT_POLL = max((ww.get("last_poll", 0.0) for ww in WORKERS.values()), default=0.0)
+        return self._send_json(200, {"ok": True, "worker_id": wid})
 
     def _handle_cooldown(self, body: dict):
         wid = str(body.get("worker_id") or "default").strip() or "default"
@@ -1340,7 +1359,7 @@ class McpToolHandler(BaseHTTPRequestHandler):
                     "result": {
                         "protocolVersion": MCP_PROTOCOL,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "st-gemini-web-bridge", "version": "1.0.0"},
+                        "serverInfo": {"name": "st-gemini-web-bridge", "version": "1.1.0"},
                         "instructions": (
                             "Sandboxed SillyTavern bridge helper. Use read_inbox(file_id) to read the full "
                             "prompt file (paginating if HAS_MORE is true), then call write_outbox(task_id, content) "
